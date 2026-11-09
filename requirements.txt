@@ -1,0 +1,7 @@
+numpy
+pyvisa
+pyvisa-py
+
+# the web page and its API
+fastapi
+uvicorn

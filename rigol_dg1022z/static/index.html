@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rigol DG1022Z</title>
+<link rel="stylesheet" href="static/wfg.css">
+</head>
+<body>
+
+<header>
+  <b>Rigol DG1022Z</b>
+  <span class="sub" id="identity">connecting&hellip;</span>
+  <span class="status" id="status"></span>
+</header>
+
+<div id="unavailable" class="unavailable" hidden></div>
+
+<!-- A channel wired to something a wrong level would damage. The envelope is
+     held by the instrument session, not by this page, so saying so here is
+     reporting, not guarding. -->
+<div id="reserved" class="reserved" hidden></div>
+<!-- CH1 handed to this page by the laser view (Release): nothing guards it. -->
+<div id="released" class="released" hidden></div>
+<div id="tripped" class="tripped" hidden></div>
+
+<main id="main" hidden>
+
+  <section class="plots">
+    <div class="plotbox">
+      <div class="plothead">Waveform <span class="sub" id="wavenote"></span></div>
+      <canvas id="wave"></canvas>
+    </div>
+    <div class="plotbox">
+      <div class="plothead">Spectrum <span class="sub" id="specnote"></span></div>
+      <canvas id="spec"></canvas>
+    </div>
+    <div class="facts" id="facts"></div>
+  </section>
+
+  <aside>
+
+    <div class="tabs" id="tabs">
+      <button data-kind="dc" class="on">DC</button>
+      <button data-kind="sine">Sine</button>
+      <button data-kind="comb">Comb</button>
+      <button data-kind="noise">Noise</button>
+    </div>
+
+    <section class="pane" data-kind="dc">
+      <div class="sub">A steady level, using the instrument's own DC mode
+        (not the arbitrary buffer).</div>
+      <label>Level
+        <input id="dc-level" type="number" step="0.1" min="-10" max="10" value="0"> V</label>
+      <div class="sub">&minus;10 to +10 V into High-Z. The instrument clamps
+        silently past that, so it is checked here first.</div>
+    </section>
+
+    <section class="pane" data-kind="sine" hidden>
+      <label>Cycles in the buffer
+        <input id="sin-cycles" type="number" step="1" min="1" value="1"></label>
+      <label>Phase
+        <input id="sin-phase" type="number" step="1" value="0"> &deg;</label>
+      <div class="sub">A whole number of cycles, so the buffer ends where it
+        began. The repeat frequency below sets the tone.</div>
+    </section>
+
+    <section class="pane" data-kind="comb" hidden>
+      <div class="sub">A Dirac comb: evenly spaced tones, summed. Every tone is
+        snapped onto a harmonic of the spacing, which is what makes the join
+        seamless in value <b>and every derivative</b>.</div>
+      <div class="grid3">
+        <label>From <input id="cmb-start" type="number" step="10" value="100"> Hz</label>
+        <label>To <input id="cmb-stop" type="number" step="10" value="1000"> Hz</label>
+        <label>Spacing <input id="cmb-space" type="number" step="10" value="100"> Hz</label>
+      </div>
+      <label>Monte-Carlo iterations
+        <input id="cmb-iter" type="number" step="500" min="1" value="2000"></label>
+      <label>Seed <input id="cmb-seed" type="number" placeholder="random"></label>
+      <div class="sub">The search picks the phase set with the highest RMS at
+        full scale &mdash; i.e. the lowest crest factor. More tones make the
+        zero-phase case worse and the search worth more.</div>
+    </section>
+
+    <section class="pane" data-kind="noise" hidden>
+      <label>Source
+        <select id="nz-src">
+          <option value="gen" selected>Generator noise (Gaussian)</option>
+          <option value="buf">Looped buffer (band-limited, a comb)</option>
+        </select></label>
+
+      <div id="nz-gen">
+        <div class="sub">The instrument's own noise, set as on the front panel
+          (defaults are its defaults). Gaussian, about 25&nbsp;MHz wide, and it
+          never repeats, so its spectrum has no lines. For a band, filter it
+          outside the generator (e.g. an SR560 low-pass).</div>
+        <div class="grid2 nzfp">
+          <div>
+            <div class="seg" id="nz-amode">
+              <button data-m="ampl" class="on">Ampl</button><button data-m="high">HiLevel</button>
+            </div>
+            <div class="nzrow">
+              <input id="nz-amp" type="number" step="0.1" value="5">
+              <select id="nz-aunit"></select>
+            </div>
+          </div>
+          <div>
+            <div class="seg" id="nz-omode">
+              <button data-m="offset" class="on">Offset</button><button data-m="low">LowLevel</button>
+            </div>
+            <div class="nzrow">
+              <input id="nz-off" type="number" step="0.1" value="0">
+              <select id="nz-ounit"><option>V</option><option>mV</option></select>
+            </div>
+          </div>
+        </div>
+        <div class="sub">dBm needs a set load (the front panel refuses it at
+          High-Z). Into High-Z the swing must stay inside &plusmn;10&nbsp;V.</div>
+      </div>
+
+      <div id="nz-buf" hidden>
+        <label>Cutoff <input id="nz-cut" type="number" step="100" value="2000"> Hz</label>
+        <label>Roll-off
+          <select id="nz-order">
+            <option value="0">brick wall</option>
+            <option value="2">Butterworth 2</option>
+            <option value="4">Butterworth 4</option>
+            <option value="8">Butterworth 8</option>
+          </select></label>
+        <label>Seed <input id="nz-seed" type="number" placeholder="random"></label>
+        <div class="sub">Built in the frequency domain on whole bins, so it is
+          periodic in the buffer and has no click at the wrap &mdash; which a
+          filtered time-domain sequence would.</div>
+      </div>
+    </section>
+
+    <section class="common">
+      <div class="grid2" id="common-grid">
+        <label>Repeat
+          <input id="freq" type="number" step="10" value="100"> Hz</label>
+        <label>Points
+          <select id="points">
+            <option>1024</option><option>2048</option><option>4096</option>
+            <option selected>8192</option>
+          </select></label>
+        <label>Amplitude
+          <input id="amp" type="number" step="0.1" min="0.001" max="20" value="4"> Vpp</label>
+        <label>Offset
+          <input id="off" type="number" step="0.1" value="0"> V</label>
+      </div>
+      <div class="sub" id="ratenote"></div>
+      <div class="row">
+        <button id="btn-preview" class="ghost">Preview</button>
+        <button id="btn-apply">Apply to CH1</button>
+        <button id="btn-out" class="warn">Output ON</button>
+      </div>
+      <div class="row">
+        <button id="btn-park" class="ghost">Park (off, 0 V)</button>
+        <button id="btn-recover" class="ghost" title="Device-clear a generator that has stopped answering">Recover</button>
+      </div>
+    </section>
+
+  </aside>
+</main>
+
+<script src="static/wfg.js"></script>
+</body>
+</html>

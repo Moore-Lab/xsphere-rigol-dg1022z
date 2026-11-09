@@ -1,0 +1,99 @@
+/* DG1022Z page — the xsphere-daq shell's visual language, so it looks native
+   when the panel mounts it. */
+
+html, body { height: 100%; }
+body { margin:0; background:#111; color:#ddd; font-family:system-ui,sans-serif;
+       font-size:14px; display:flex; flex-direction:column; }
+
+header { padding:8px 14px; background:#000; display:flex; align-items:center;
+         gap:10px; flex-wrap:wrap; flex:0 0 auto; }
+header b { font-size:16px; }
+.sub { color:#888; font-size:12px; line-height:1.5; }
+.status { color:#7cf; font-size:12px; margin-left:auto; }
+.status.err { color:#c77; }
+.status.busy { color:#fd8; }
+
+button { background:#264; color:#dfd; border:1px solid #486; border-radius:4px;
+         padding:6px 11px; cursor:pointer; font-size:13px; }
+button:hover:not(:disabled) { background:#386; }
+button:disabled { opacity:.45; cursor:default; }
+button.ghost { background:#222; color:#bbb; border-color:#444; }
+button.ghost:hover:not(:disabled) { background:#333; }
+button.warn { background:#622; color:#fdd; border-color:#a55; }
+button.warn:hover:not(:disabled) { background:#833; }
+button.on { background:#143; border-color:#386; color:#9e9; }
+:focus-visible { outline:2px solid #4a8; outline-offset:1px; }
+
+input, select { background:#1a1a1a; color:#ddd; border:1px solid #444;
+                border-radius:4px; padding:4px 6px; font-size:13px;
+                font-family:inherit; width:7em; }
+input:focus, select:focus { border-color:#4a8; }
+label { display:inline-flex; align-items:center; gap:6px; color:#999;
+        font-size:12px; margin:4px 0; }
+
+main { flex:1; display:flex; min-height:0; }
+.plots { flex:1; display:flex; flex-direction:column; padding:10px 14px;
+         min-width:0; gap:10px; }
+.plotbox { flex:1; display:flex; flex-direction:column; min-height:150px; }
+.plothead { font-size:12px; color:#cde; font-weight:600; margin-bottom:4px;
+            display:flex; gap:8px; align-items:baseline; }
+canvas { flex:1; width:100%; background:#0b0b0b; border:1px solid #262626;
+         border-radius:6px; min-height:120px; }
+
+.facts { display:flex; flex-wrap:wrap; gap:6px; }
+.fact { background:#161616; border:1px solid #2a2a2a; border-radius:4px;
+        padding:4px 9px; font-size:11.5px; color:#bbb; }
+.fact b { color:#dfd; font-weight:600; }
+.fact.good { border-color:#386; }
+.fact.bad { border-color:#a55; color:#fbb; }
+
+aside { width:340px; flex:0 0 340px; border-left:1px solid #262626;
+        overflow-y:auto; padding:10px 12px 24px; }
+@media (max-width:900px) {
+  main { flex-direction:column; }
+  aside { width:auto; flex:0 0 auto; border-left:none;
+          border-top:1px solid #262626; }
+}
+
+.tabs { display:flex; gap:4px; margin-bottom:10px; }
+.tabs button { flex:1; background:#1c1c1c; border-color:#333; color:#999; }
+.tabs button.on { background:#143; border-color:#386; color:#9e9; }
+
+.pane { border-bottom:1px solid #222; padding-bottom:10px; margin-bottom:10px; }
+.pane label { display:flex; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+.grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:5px; }
+.grid2 label, .grid3 label { display:flex; flex-direction:column;
+                             align-items:flex-start; gap:3px; }
+.grid2 input, .grid2 select, .grid3 input { width:100%; box-sizing:border-box; }
+.row { display:flex; gap:7px; margin-top:9px; flex-wrap:wrap; }
+.row button { flex:1 1 auto; }
+
+/* A reserved channel, and what the watchdog found. Both are reports: the
+   envelope is enforced in the instrument session, below this page. */
+.reserved, .tripped {
+  margin: 8px 12px; padding: 8px 10px; border-radius: 6px;
+  font-size: 13px; line-height: 1.45;
+}
+.reserved { background: #10243a; border: 1px solid #1f4e79; color: #cfe4ff; }
+.released { margin: 8px 16px 0; padding: 8px 12px; border-radius: 4px; font-size: 13px;
+            background: #3a1d10; border: 1px solid #a5552a; color: #ffd3b8; }
+.reserved button, .released button { margin-left: 8px; padding: 2px 10px; font-size: 12px; }
+.tripped  { background: #3a2410; border: 1px solid #8a5a1f; color: #ffd9a8;
+            font-weight: 600; }
+button.blocked { opacity: .55; }
+
+.unavailable { margin:24px 16px; padding:14px 16px; background:#1d1414;
+               border:1px solid #733; border-radius:6px; color:#fbb; }
+
+/* Generator noise: the front panel's paired softkeys (Ampl|HiLevel, Offset|LowLevel). */
+.seg { display:flex; gap:2px; margin-bottom:4px; }
+.seg button { flex:1; padding:3px 4px; font-size:12px; background:#1c1c1c; border-color:#333; color:#999; }
+.seg button.on { background:#143; border-color:#386; color:#9e9; }
+.nzrow { display:flex; gap:4px; }
+.nzrow input { flex:1; min-width:0; }
+.nzrow select { width:auto; }
+.nzfp { margin:6px 0; }
+/* .grid2 sets display:grid, which would otherwise beat the hidden attribute. */
+#common-grid[hidden], .nzfp[hidden] { display:none; }
+#nz-src { flex:1; margin-left:6px; }

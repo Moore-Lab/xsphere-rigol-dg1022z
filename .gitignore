@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Claude Code local tooling (as in the sibling repos)
+.claude/
