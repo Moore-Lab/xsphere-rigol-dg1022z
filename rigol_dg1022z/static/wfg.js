@@ -14,6 +14,7 @@ let KIND = 'dc';
 // for 'gen', which of the front panel's paired softkeys is lit.
 let NZSRC = 'gen', AMODE = 'ampl', OMODE = 'offset';
 let S = {};
+let CH = 1;               // the channel Apply and Output act on (header buttons)
 let LAST = null;          // last preview/apply payload, for the plots
 let busy = false;
 
@@ -52,7 +53,7 @@ function payload() {
     amplitude_vpp: Number($('amp').value),
     offset_v: Number($('off').value),
     frequency_hz: Number($('freq').value),
-    channel: 1,
+    channel: CH,
   };
   if (KIND === 'dc') { p.level_v = Number($('dc-level').value); p.level = p.level_v; }
   if (KIND === 'sine') {
@@ -411,9 +412,22 @@ function render() {
   }
   $('identity').textContent =
     `${S.idn || ''}${S.simulated ? '  [SIMULATED]' : ''}`;
-  const ch1 = (S.channels || [])[0] || {};
-  $('btn-out').textContent = ch1.output_on ? 'Output OFF' : 'Output ON';
+  // Every channel's state in the header; Apply and Output act on the selected one.
+  const chans = S.channels || [];
+  $('chsum').textContent = chans.map(c => {
+    const what = String(c.function || '?').startsWith('DC')
+      ? `DC ${fmtV(c.dc_volts ?? c.offset_v ?? 0)}`
+      : `${c.function || '?'} ${c.amplitude_vpp != null ? Number(c.amplitude_vpp).toPrecision(3) + ' Vpp' : ''}`
+        + `${c.frequency_hz != null ? ' @ ' + fmtHz(c.frequency_hz) : ''}`
+        + `${c.offset_v ? ' on ' + fmtV(c.offset_v) : ''}`;
+    return `CH${c.channel}: ${what}, ${c.output_on ? 'ON' : 'off'}`;
+  }).join('   ·   ');
+  document.querySelectorAll('#chsel button').forEach(b =>
+    b.classList.toggle('on', Number(b.dataset.ch) === CH));
+  const ch1 = chans.find(c => c.channel === CH) || chans[CH - 1] || {};
+  $('btn-out').textContent = `CH${CH} ` + (ch1.output_on ? 'Output OFF' : 'Output ON');
   $('btn-out').classList.toggle('on', !!ch1.output_on);
+  $('btn-apply').textContent = `Apply to CH${CH}`;
 
   // Reservations. The instrument session enforces these; the page only has
   // to make sure nobody is surprised when Apply comes back 409.
@@ -457,15 +471,15 @@ function render() {
 
   // Apply/Output would be refused on a reserved channel that is driving;
   // say so on the button rather than letting it look broken.
-  const ch1res = S.reservations && S.reservations['1'];
+  const ch1res = S.reservations && S.reservations[String(CH)];
   const genNoiseOn = KIND === 'noise' && NZSRC === 'gen';
   const blocked = !!(ch1res && (ch1.output_on || genNoiseOn));
   $('btn-apply').classList.toggle('blocked', blocked);
   $('btn-apply').title = !blocked ? ''
     : genNoiseOn
-      ? `CH1 is reserved by ${ch1res.owner}: Gaussian noise has no hard peak, `
-        + `so the reservation refuses it on CH1, output on or off.`
-      : `CH1 is reserved by ${ch1res.owner} and driving: switch the output off `
+      ? `CH${CH} is reserved by ${ch1res.owner}: Gaussian noise has no hard peak, `
+        + `so the reservation refuses it on CH${CH}, output on or off.`
+      : `CH${CH} is reserved by ${ch1res.owner} and driving: switch the output off `
         + `first, and only a waveform inside its envelope will be accepted.`;
   const pts = Number($('points').value), f = Number($('freq').value);
   $('ratenote').textContent = KIND === 'noise'
@@ -529,10 +543,13 @@ function boot() {
   $('btn-preview').addEventListener('click', preview);
   $('btn-apply').addEventListener('click', apply);
   $('btn-out').addEventListener('click', async () => {
-    const ch1 = (S.channels || [])[0] || {};
-    try { S = await api('output', { channel: 1, on: !ch1.output_on }); render(); }
+    const chans = S.channels || [];
+    const ch = chans.find(c => c.channel === CH) || chans[CH - 1] || {};
+    try { S = await api('output', { channel: CH, on: !ch.output_on }); render(); }
     catch (e) { say(e.message, 'err', true); }
   });
+  document.querySelectorAll('#chsel button').forEach(b =>
+    b.addEventListener('click', () => { CH = Number(b.dataset.ch); render(); }));
   $('btn-park').addEventListener('click', async () => {
     try { S = await api('park', {}); render(); say('parked: outputs off, 0 V', null, true); }
     catch (e) { say(e.message, 'err', true); }

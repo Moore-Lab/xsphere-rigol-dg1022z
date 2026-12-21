@@ -14,6 +14,205 @@ absolute. See the [README](../README.md) for the operating manual.
 
 ---
 
+## 2026-12-04 12:18 — The range hold FAILED on the scope: it clamps CH1 and drives MOD IN to −13 V; undone, off by default
+
+**Run.**
+- Panel restarted by AI control 12:16 onto the hold code. Lucas re-enabled the card; AI control gave the go at 12:17; no sphere in the trap.
+- I set 0.5 A (the ramp from 0 V held the range at −2.5 V) and D at ±20 V, then ran `laser_range_hold_check.py`.
+- Files: `D:\xsphere-data\awg\holdcheck_20261204_1218\`.
+
+**Per phase.**
+| phase | result |
+|---|---|
+| ramp_up / ramp_down to 0.9 A | "PASS" with no blanks, but D stopped at **−1.94 V**, not −1.0 V: clamped. The check did not test the settle on this phase. |
+| span_up to 2.0 A | **FAIL**: settled at −1.99 V against +10 V. The laser view believed it had reached 2.0 A. |
+| span_down | settled at −4.99 V. |
+| sine start | **FAIL**: the live sine read back centred at −2.0 V (clamped) and was put back to DC −5 V. Meanwhile D sat at **−12.5…−13.3 V for 257 ms**, then 0 V for 50 ms. |
+| sine stop | PASS. |
+| noise, 0 V route | "PASS" with no blanks, but its walk to 0 V stopped at −1.94 V too: clamped. |
+| noise, level route | **FAIL**: D at **−12.5…−13.3 V for 268 ms**, then **0 V (the 1.0 A dial) for ~400 ms**, then −5 V. |
+
+**Reading.** A held range only spans its own levels; for the one picked at −2.5 V that is about −10…−1.94 V. Writes outside it are clamped silently, and the readback shows the clamped value only for some shapes. Function changes under a hold produce excursions beyond ±10 V. So the range hold is no fix for MOD IN.
+
+**Undone.**
+- 12:20:28: `:SOUR1:VOLT:RANG:AUTO ON`, sent from a separate pyvisa session as one write (no query, so no reply could cross the panel's I/O).
+- Then 0.5 → 0.85 A recorded on D: it settled at −1.502 V, so auto range is back. It also showed one 23 ms blank at about −2 V: auto range's old behaviour.
+- D off. The noise block is on and the route is back to 0 V. The running panel's `range_held` flag still reads True (stale); it gates only noise, which stays blocked.
+
+**Code.** `laser.RANGE_HOLD_AUTO = False`: the laser view never holds, and bring-up puts a held range back to auto. The tests turn it on to exercise the walk. 106 pass, including a new test that by default it never holds and undoes a hold found at bring-up.
+
+**What is left for z noise** (to put to Lucas):
+- **a)** Characterise the ranges with MOD IN unplugged (`release`, a dummy load or just the scope): which hold, picked how (for example at a large amplitude), spans ±10 V without clamping, and whether its switches are clean. Then decide.
+- **b)** Another generator for MOD IN. The DG822's ranges are unmeasured, and it needs a cabling change.
+- **c)** Keep the plain z sweeps (the live sine), which worked. Their amplitude walk probably blanks once at the start of each sweep; worth one scope look.
+
+## 2026-12-04 12:09 — The range hold: built and sim-tested, not live
+
+**Why.** Lucas, to AI control: "Yes, set up z". The question was whether to implement the range hold and restart for z noise.
+
+**Driver.**
+- `set_range_hold(hold, channel)`: writes `:SOUR<n>:VOLT:RANG:AUTO OFF|ON`, checks errors, and reads back.
+- `range_held(channel)`: True if held, False if auto, None if unknown.
+- The simulator models the command and its query; it does not model the blanks.
+- `start_arb_live(..., anywhere=)` / `stop_arb_live(..., anywhere=)` may switch away from 0 V only with the range held.
+
+**Laser.**
+- `RANGE_HOLD_V = 2.5`. The range is held when the level is surely on the wide range:
+  - at bring-up if the laser sits at |V| ≥ 2.5 (the shutdown parks it at −10 V);
+  - else the first time the worker's DC ramp or offset walk passes it;
+  - a hold already on at bring-up is trusted (only this code sets it, and only out there).
+- `release()` still writes nothing (the existing test), so the range stays as it is; reclaim adopts the hold.
+- `modulate_noise` refuses until the range is held.
+- `set_noise_switch(at_zero)`: the route. True (the default) is in and out at 0 V on MOD IN; False is at the laser's level, which needs the hold.
+- The DC ramp and offset walk now land exactly on the target, instead of stopping up to 100 µV short at the "arrived" tolerance.
+- `state()` adds `range_held`, `modulation.switch_at_zero`, and a note while it is not held.
+
+**Tests.** 105 passed, including 7 new range-hold tests:
+- set and read back;
+- bring-up at −10 V holds;
+- bring-up trusts an existing hold;
+- from 0 V the hold comes only once past 2.5 V;
+- noise needs the hold;
+- release / reclaim;
+- the level route needs the hold and never visits 0 V.
+
+**Check tool.** `tools/laser_range_hold_check.py` runs these phases at a dark 0.5 A centre (D on), each with a capture and a PASS test:
+- ramp across −2 V (to 0.9 A and back);
+- span to 2.0 A and back, which must settle within 0.1 V;
+- the laser card's sine start/stop;
+- noise by the 0 V route and by the level route, start/stop.
+
+PASS means: no jump beyond 0.5 V + the waveform's own step + 50 mV, nothing out of band, and no ≥ 5 ms stretch at 0 V entered from beyond 0.5 V.
+- The detector finds all six blanks of the 03:32 recording.
+- On the simulated panel it ran end to end and left the block on, the route at zero and the laser at 0.5 A.
+
+**Not live.** It needs AI control's restart, on Lucas's word, once his droplet is done. Then the check.
+
+## 2026-12-04 03:32 — The 0 V version FAILED too: the blanks are the output range relay, in DC ramps as well
+
+- **Run.** On the rig panel after the 03:27 restart, per Lucas via AI control (~03:31): "Coordinate with the DAQ panel to test the laser mod with noise … Try to keep things within a safe limit".
+  - Settings: centre 0.5 A, 7–198 Hz at 20 kSa/s, 20 mA rms.
+  - Files: `D:\xsphere-data\awg\scopecheck_20261204_0333_0V\`.
+  - Restored at 03:33:02: laser 0.85 A, D off, block back on.
+- **The blanks** (D at 0.000 V, 23–43 ms each; `blanks.py` in the scratchpad finds them):
+  - DC ramp −5 → 0: from −2.35 V.
+  - USER offset walk 0 → −5: from −1.90 V, came back at −3.74 V.
+  - Amplitude walk-up at −5 V.
+  - Amplitude walk-down at −5 V.
+  - USER offset walk −5 → 0: from −2.53 V.
+  - DC ramp 0 → −5: from −1.93 V, then an **undershoot to ≤ −10 V (D clipped) for ~20 ms** before the ramp went on.
+- **The 02:04 blanks re-read with this.** Both sat at −5 V at the amplitude change: the walk-down to 0.01 Vpp at stop (19 ms after the command) and the walk-up at start. So they were most likely the amplitude range relay, not the function switch.
+- **Cause.** The auto-ranging output relay:
+  - it switches as |offset| crosses about 2 V (with hysteresis), and as the amplitude crosses some value in 0.01–0.6 Vpp;
+  - during the switch the output reads 0 V.
+- **It is not specific to noise.** The laser card's DC ramps do it too. Every ramp across ±2 V on MOD IN (≈0.8 A and ≈1.2 A on a 1.0 A dial) blanks the laser to the dial current for ~40 ms, sometimes with an undershoot. That includes AI control's 0.85 ↔ 2.0 A drive ramps and the panel's park.
+  - The November "landing exactly" ramp numbers could not show it.
+  - `live_sine_scope_check.py` was dry-run only; I had wrongly called the DC↔sine switch "measured in November".
+- **The fix to measure:** `[:SOURce<n>]:VOLTage:RANGe:AUTO {OFF|ON}` (DG1000Z programming guide p. 2-186). OFF holds the range, so "the possible transient amplitude variation of the output signal when the attenuator range is changed … can be eliminated", at some cost in accuracy, resolution and fidelity.
+  - The range is held wherever it is when set, so it must be held on the range that covers ±10 V; selecting that without moving the output is the open question.
+  - No route in the panel sends it, so it needs code and a restart, and Lucas said no restarts tonight. For the morning: add range hold to the driver and the laser bring-up, then measure ramps, sine and noise at a dark centre.
+- **Laser noise stays blocked.** `LIVE_NOISE_BLOCKED` and the `ARB_SWITCH_V` comment now say this; it takes effect at the next restart. Tests: 17 pass.
+
+## 2026-12-04 03:16 — Live noise, 0 V-switch version: in and out only where a blank is no step
+
+**Why.** After the 02:04 check, Lucas: "yes, build the 0 V switch version".
+
+**Driver.**
+- `ARB_SWITCH_V = 0.0` and `ARB_SWITCH_TOL_V = 5 mV` (with the measurement in the comment).
+- `start_arb_live` refuses a channel whose DC is not at 0 V. Its route is unchanged: through a sine at the start amplitude, then into the buffer.
+- `stop_arb_live` is its own method now. It refuses a buffer not centred on 0 V ("walk the offset there first"), then does `stop_sine_live`'s return.
+- New `set_arb_offset_live(volts)`: moves a driving buffer's centre by ≤ `live_step_v` a write, with the swing about the new centre checked against the envelope. It keeps `dc_last` with it, so a watchdog restore lands at the present level.
+
+**Laser worker.**
+- Start: DC ramp to 0 V → `start_arb_live` there → offset walked to the level in USER (only at the start amplitude) → amplitude walked up.
+- Stop, off, park, a new buffer: amplitude down → offset walked to 0 V → `stop_arb_live` → DC ramp to the target.
+- `modulate_noise` refuses if 0 V (the dial) is outside the rails.
+- The block is now per instance:
+  - `LaserPower.noise_block` / `set_noise_block(reason | None)`, defaulting to `LIVE_NOISE_BLOCKED`, whose text now says the 0 V version is built but unmeasured;
+  - `state().modulation` gains `switch_v`.
+- The laser passes through the dial current (1.0 A today) on every start and stop.
+
+**Tests.**
+- `test_live_noise.py` (17):
+  - the switch only at 0 V;
+  - the offset walk bounded and inside the envelope;
+  - every laser walk switches with the offset at 0 V on both sides, including off;
+  - rails without 0 V refuse;
+  - lifting the block writes nothing.
+- Suite 98 passed before the last text change.
+
+**Scope check tool.**
+- It lifts the block for its own run (`/awgnoise/api/laser {unblock}`) and always puts it back.
+- Its band runs from min(level, 0) to max(level, 0).
+- PASS needs no jump beyond 0.5 V plus the buffer's step plus 50 mV, which a blank away from 0 V would break, and nothing out of band.
+- Ran end to end on the simulated panel: unblocked, played, stopped, blocked again, laser back at 0.5 A DC. Its FAIL there is the simulated scope's synthetic D.
+
+**Still to do on hardware.** Panel restart, then the check at a 0.5 A centre; the laser goes to 1.0 A during each switch.
+
+## 2026-12-04 02:04 — The live-noise scope check FAILED: the arbitrary switch blanks CH1 for 43 ms
+
+- **Run.** Lucas's word ("go ahead with the dark check"); AI control had paused its driver.
+  - `tools/live_noise_scope_check.py` on the rig panel, laser at 0.5 A (−5 V on MOD IN).
+  - 7–198 Hz at 20 kSa/s, 20 mA rms. D at ±10 V, 500 kS/s.
+  - Files: `D:\xsphere-data\awg\scopecheck_20261204_0205\` (h5, png, json).
+- **Start.** At the switch from the 0.01 Vpp live sine into the buffer (FUNC USER / ARB MODE SRATE), D sat at **0.000 V for 43.3 ms**, then came back with the noise.
+- **Stop.** At the switch from the buffer back to DC (`:APPL:DC`, about 19 ms after the command), D again sat at **0.000 V for 43.3 ms**, then −5.000 V DC.
+- 0 V on MOD IN is the dial current: the laser stepped 0.5 → 1.0 A for 43 ms each time.
+  - A blanked output, not a level slip: flat at 0 V, the same length both ways.
+  - The November DC ↔ sine switch is clean; entering and leaving the arbitrary function is not, on firmware 03.01.12.
+- **The noise itself was right.**
+  - Steady rms on D 200.5 mV against 200 asked (×1.002); mean −4.991 V.
+  - The amplitude writes in USER mode showed no excursion.
+- **Blocked.** `laser.LIVE_NOISE_BLOCKED` (the reason, with the numbers) makes `modulate_noise` refuse, and `state().modulation.noise_blocked` carries it. Stopping stays open. The tests lift it with monkeypatch to keep testing the walk.
+- **A way that may work.** Do every arbitrary switch at 0 V on MOD IN, where a blank changes nothing:
+  - walk the level to 0 V (the dial current) on DC;
+  - switch in there;
+  - walk `:VOLT:OFFS` in USER mode to the level asked;
+  - walk the amplitude up; and back out the same way.
+  - Costs and unknowns: the laser passes through the dial current (1.0 A today), slowly. Whether an offset walk in USER mode is clean has to be measured, at a level where the laser is lit, with no sphere.
+  - Lucas's call.
+
+## 2026-12-04 (night) — Live noise: a buffer on the laser without passing through the dial
+
+**Why.** Lucas wants band-limited noise on the laser's MOD IN (the trap's z drive). The parent's /awgnoise page could upload only to a channel whose output is off, and CH1 never is (a stopped MOD IN is the dial current). His words: "start developing the laser driver version".
+
+**Driver (`device.py`).**
+- `start_arb_live(samples, sample_rate_hz, amplitude_vpp, channel, info)`: a DRIVING DC channel → the buffer centred on that same level.
+  - It goes DC → a live sine at the start amplitude (the switch measured in November) → DAC16 upload → `FUNC USER` → SRATE mode and rate → `VOLT`/`OFFS` written explicitly → read back.
+  - Anything other than the buffer at the asked levels goes back to DC at the centre.
+  - Why through the sine: Rigol doesn't say what the upload or the function change does to a driving channel, or which amplitude a DC channel hands on. Holding the small sine's amplitude first means whichever command switches it, it plays at that amplitude.
+  - The start amplitude must be ≤ `live_step_v`, not 2× as for the sine: the sine's phase and the buffer's sample at the switch can sit on opposite sides.
+- `set_arb_amplitude_live`: shares `_set_amplitude_live` with the sine. Each refuses the other's shape.
+- `stop_arb_live = stop_sine_live`: `:APPLy?` gives the centre and the amplitude for both shapes. It now also clears `loaded`.
+
+**Laser (`laser.py`).**
+- `modulate_noise(samples, rate, amplitude_a, top_hz, info)`: noise as a third shape (USER) in the ONE ramp worker.
+  - Walk-in at `MOD_START_VPP`, then the amplitude walked ≤ `MAX_STEP_V` of peak a write.
+  - unmodulate, off, park and a level change wind it down to DC first, as for the sine.
+  - A new buffer (a new seq) winds the old one down to DC and starts the new one.
+- Gates: the noise needs the controls enabled; a sine and noise exclude each other; the band top must be ≤ `MAX_MOD_HZ`; the trough and peak must sit inside the rails and 0..2 A.
+- Bring-up adopts a USER channel inside the envelope (no frequency needed) without writing anything, and the next command winds it down.
+- `state()` adds `modulation.kind` ("sine" or "noise") and `modulation.noise` (peak, rms, band, build). Notes say "playing noise …".
+- **Bug found and fixed, in the sine too.** The target Vpp was not rounded, but the worker's writes are rounded to 6 places. A non-round amplitude never "arrived", so the worker rewrote it every 20 ms for ever. `modulate` and `modulate_noise` now round the target.
+
+**Tests.** `tests/test_live_noise.py` (12): every write is bounded and the output never stops, using the simulator's per-write trace with the sine and the buffer both counted as swings. The suite is 93 passed.
+
+**On the scope (not run yet).**
+- `tools/live_noise_scope_check.py` is the twin of the sine's check: capture D through start and stop, report the largest jump against the buffer's own held-sample step, and the band and steady rms. Defaults: 0.5 A dark centre, 5-200 Hz, 20 mA rms, ×100 oversample.
+- It ran end to end against a simulated panel; the simulated scope's D is synthetic, so the numbers there mean nothing.
+- **Run it at a dark centre, on Lucas's word, before any noise on a lit laser.**
+
+## 2026-11-17 (night) — The page drives CH2 too
+
+Lucas: "in the dg1022 tab I only see ch 1". The page was written for the laser and always sent `channel: 1`.
+CH2 now drives the tip-tilt mirror's Z input (the parent's `xsphere_daq/tiptilt.py`).
+- The header has a **CH1 / CH2** switch, and a line with both channels' state (`CH1: DC 0.00 V, ON · CH2: ...`).
+- Apply, Output and the reservation hints act on the selected channel. The laser banners stay on CH1.
+- No server change: every route already took `channel`. The page is served from disk, so a reload brings it.
+- Checked on the simulator: DC +1.5 V applied to CH2, its output toggled, and CH1 left as it was.
+
+---
+
 ## 2026-11-06 (13:35) — Release CH1 from the laser, and take it back
 
 **Why.** Lucas, testing the generator's noise into an SRS and a scope with MOD IN unplugged, hit the reservation's

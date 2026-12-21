@@ -54,6 +54,8 @@ import threading
 import time
 from typing import Optional
 
+from .device import ARB_SWITCH_V
+
 #: The name every refusal and the page show when the reservation bites.
 LASER_OWNER = "the laser's MOD IN"
 
@@ -91,6 +93,44 @@ MOD_START_VPP = 0.01
 #: fastest this can run while still bounding every single step.
 RAMP_INTERVAL_S = 0.02
 
+#: Why live noise is refused (None = allowed). Measured on the scope 2026-12-04
+#: 02:04 (input D, the MOD IN tee, at a dark 0.5 A): the DG1022Z (firmware
+#: 03.01.12) BLANKS CH1 to 0 V for 43 ms each time it enters the arbitrary
+#: function (the sine -> buffer switch in start_arb_live) and each time it
+#: leaves it (:APPLy:DC from the buffer). 0 V on MOD IN is the dial current,
+#: so the laser stepped 0.5 -> 1.0 A for 43 ms, twice. The DC <-> sine switch of
+#: the live sine is clean; the arbitrary one is not. Files:
+#: D:\xsphere-data\awg\scopecheck_20261204_0205.
+LIVE_NOISE_BLOCKED: Optional[str] = (
+    "noise on the laser is switched off: on the scope (12-04 02:04) the DG1022Z "
+    "blanked CH1 to 0 V, which is the dial current, for 43 ms each time it "
+    "entered or left the arbitrary waveform, so the laser stepped by "
+    "~0.5 A twice. The 0 V-switch version failed too (12-04 03:32): the "
+    "blanks come from the output range relay, at about +/-2 V on MOD IN and "
+    "when the amplitude crosses a range, in DC ramps as well. Holding the "
+    "range (12-04 12:18) clamped the output to its range and drove MOD IN to "
+    "-13 V at the function switches, so it is no fix either.")
+#: Beyond this |level| on MOD IN the auto-ranging output has surely selected its
+#: widest range (the relay switched at about 1.9-2.4 V on 12-04), so that is
+#: where the range is held: at bring-up if the laser sits out there (the
+#: shutdown parks it at -10 V), else the first time a ramp passes it.
+RANGE_HOLD_V = 2.5
+#: Whether the laser view holds the range at all. OFF since the 12-04 12:18
+#: scope check (D:\xsphere-data\awg\holdcheck_20261204_1218): held on the
+#: range picked at -2.5 V, CH1 could not go above about -1.94 V (ramps to 0.9 A
+#: and 2.0 A stopped there while the laser view believed them done), and the
+#: live sine / buffer switches under the hold were clamped to a -2 V centre and
+#: drove MOD IN to -12.5..-13.3 V with blanks. So the hold is not a fix; with
+#: this off, bring-up puts a held range back to auto. The tests turn it on to
+#: exercise the noise walk.
+RANGE_HOLD_AUTO = False
+
+#: The 0 V-switch version (built 12-04 after that check): the level is walked
+#: to 0 V on MOD IN, the buffer goes in there, its offset is walked to the
+#: level asked for in USER, and the reverse on the way out. Not yet measured,
+#: so the block above stays the default; LaserPower.set_noise_block(None) lifts
+#: it for one panel run (the scope check tool does, and puts it back).
+
 
 #: What every laser command says while CH1 is handed to the waveform page.
 RELEASED_TEXT = ("CH1 is released to the waveform page, so the laser view "
@@ -104,6 +144,18 @@ def volts_for_current(amps: float, front_panel_a: float = DEFAULT_FRONT_PANEL_A)
 
 def current_for_volts(volts: float, front_panel_a: float = DEFAULT_FRONT_PANEL_A) -> float:
     return float(front_panel_a) + MOD_IN_A_PER_V * float(volts)
+
+
+def _shape(function) -> Optional[str]:
+    """``:APPLy?``'s shape as the three this view drives, or None.
+
+    DC (a level), SIN (the live sine) and USER (the live noise buffer).
+    """
+    s = str(function or "").upper()
+    for k in ("DC", "SIN", "USER"):
+        if s.startswith(k):
+            return k
+    return None
 
 
 class LaserPower:
@@ -146,6 +198,23 @@ class LaserPower:
         #: Modulation as last written by the worker.
         self._mod_vpp = 0.0
         self._mod_freq_now: Optional[float] = None
+        #: Noise asked for: peak-to-peak volts of a buffer normalised to peak 1
+        #: (0 = none), and the buffer itself ({"seq", "samples", "rate",
+        #: "top_hz", "info"}). Each request gets a new seq; the worker winds a
+        #: buffer with an old seq down to DC before it starts the new one.
+        self._noise_target_vpp = 0.0
+        self._noise: Optional[dict] = None
+        self._noise_seq = 0
+        #: Noise as last written by the worker.
+        self._noise_vpp = 0.0
+        self._noise_seq_now: Optional[int] = None
+        #: Why noise is refused on this instance (None = allowed).
+        self._noise_block: Optional[str] = LIVE_NOISE_BLOCKED
+        #: The output range is held (device.set_range_hold) on the wide range.
+        self._range_held = False
+        #: Noise goes in and out at 0 V on MOD IN (True), or at the laser's own
+        #: level (False: only with the range held; see set_noise_switch).
+        self._noise_at_zero = True
 
     # -- gates -------------------------------------------------------------
 
@@ -183,6 +252,9 @@ class LaserPower:
                     "down; release it once that has finished")
             with self._s.lock:
                 self._s.gen.release(self.channel)
+            # The range is left as it is (release writes nothing); reclaim's
+            # bring-up adopts a hold it finds.
+            self._range_held = False
             self._reserved = False
             self._prepared = False
             self._released = True
@@ -190,6 +262,8 @@ class LaserPower:
             self._enabled, self._enabled_by = False, ""
             self._mod_target_vpp = 0.0
             self._mod_freq = None
+            self._noise_target_vpp = 0.0
+            self._noise = None
             self._target_v = None
             self._error = None
         return self.state()
@@ -241,7 +315,8 @@ class LaserPower:
                 f"limits must satisfy {MOD_IN_VMIN:g} <= min < max <= "
                 f"{MOD_IN_VMAX:g} V; got {lo:g}..{hi:g}")
         with self._lock:
-            amp = max(self._mod_vpp, self._mod_target_vpp) / 2.0
+            amp = max(self._mod_vpp, self._mod_target_vpp,
+                      self._noise_vpp, self._noise_target_vpp) / 2.0
             if amp > 0 and self._target_v is not None and (
                     self._target_v + amp > hi + 1e-9
                     or self._target_v - amp < lo - 1e-9):
@@ -328,7 +403,19 @@ class LaserPower:
                         gen.seed_restore_level(here, self.channel)
                     else:
                         gen.set_dc_level(here, self.channel, verify=True)
-                if sine:
+                    self._hold_range_if_wide(gen, here, at_bring_up=True)
+                if sine and sine.get("kind") == "noise":
+                    # A restart under running noise (the panel's own shutdown
+                    # winds it down first, so this is a crash). Take it over
+                    # as it is, buffer unknown: nothing is written now, and
+                    # the next command winds it down to DC without a step.
+                    self._noise_seq += 1
+                    self._noise = {"seq": self._noise_seq, "samples": None,
+                                   "rate": None, "top_hz": None,
+                                   "info": {"adopted": True}}
+                    self._noise_vpp = self._noise_target_vpp = sine["vpp"]
+                    self._noise_seq_now = self._noise_seq
+                elif sine:
                     # A restart under a running modulation: take it over as
                     # it is. Whatever comes next winds it down without a step.
                     self._mod_vpp = self._mod_target_vpp = sine["vpp"]
@@ -366,16 +453,63 @@ class LaserPower:
             return float(level), None
         centre, vpp, hz = (st.get("offset_v"), st.get("amplitude_vpp"),
                            st.get("frequency_hz"))
-        if (driving and fn.startswith("SIN")
-                and None not in (centre, vpp, hz)
+        buf = fn.startswith("USER")
+        # A buffer's "frequency" depends on the arb mode and is not needed to
+        # wind it down, so only a sine has to report one.
+        if (driving and (fn.startswith("SIN") or buf)
+                and None not in (centre, vpp) and (buf or hz is not None)
                 and RESERVATION_VMIN - 1e-9 <= centre - vpp / 2.0
                 and centre + vpp / 2.0 <= self._limit_max_v + 1e-9):
-            return float(centre), {"vpp": float(vpp), "hz": float(hz)}
+            return float(centre), {"vpp": float(vpp),
+                                   "hz": None if hz is None else float(hz),
+                                   "kind": "noise" if buf else "sine"}
         gen.set_output(ch, False)
         gen.set_load(ch, "INF")
         gen.set_dc(0.0, ch)
         gen.set_output(ch, True)
         return 0.0, None
+
+    # -- the output range ------------------------------------------------
+
+    def _hold_range_if_wide(self, gen, level, at_bring_up=False):
+        """Hold the output range once it is surely the wide one. The caller
+        holds the session lock. Never raises: a failure is noted, and the laser
+        works as before (auto-ranging, with its ~40 ms blanks at +/-2 V)."""
+        if self._range_held:
+            return
+        try:
+            if not RANGE_HOLD_AUTO:
+                # Never hold (see RANGE_HOLD_AUTO); undo a hold found at bring-up.
+                if at_bring_up and gen.range_held(self.channel) is True:
+                    gen.set_range_hold(False, self.channel)
+                return
+            if at_bring_up and gen.range_held(self.channel) is True:
+                # Held by an earlier run of this code, which holds only on the
+                # wide range (the instrument keeps it across a panel restart).
+                self._range_held = True
+                return
+            if abs(float(level)) >= RANGE_HOLD_V - 1e-9:
+                self._range_held = bool(gen.set_range_hold(True, self.channel))
+        except Exception as exc:
+            self._error = f"could not hold the output range: {type(exc).__name__}: {exc}"
+
+    @property
+    def range_held(self) -> bool:
+        return self._range_held
+
+    def set_noise_switch(self, at_zero: bool) -> dict:
+        """Where the noise enters and leaves the buffer: at 0 V on MOD IN (True,
+        the default: the laser visits the dial current) or at its own level
+        (False: allowed only with the range held, and only while no noise is
+        playing). For the scope check to compare the two."""
+        with self._lock:
+            if self.noise_playing:
+                raise PermissionError("the laser is playing noise: stop it first")
+            if not at_zero and not self._range_held:
+                raise PermissionError("switching at the laser's level needs the output "
+                                      "range held, and it is not yet")
+            self._noise_at_zero = bool(at_zero)
+        return self.state()
 
     # -- reading -----------------------------------------------------------
 
@@ -392,7 +526,7 @@ class LaserPower:
         None for any other shape, or if the instrument did not answer.
         """
         lv = self._read_level()
-        if lv is None or lv["function"] not in ("DC", "SIN"):
+        if lv is None or _shape(lv["function"]) is None:
             return None
         return lv["centre_v"]
 
@@ -402,8 +536,13 @@ class LaserPower:
 
     @property
     def modulating(self) -> bool:
-        """A modulation is running or has been asked for."""
-        return self._mod_vpp > 0 or self._mod_target_vpp > 0
+        """A modulation (sine or noise) is running or has been asked for."""
+        return (self._mod_vpp > 0 or self._mod_target_vpp > 0
+                or self._noise_vpp > 0 or self._noise_target_vpp > 0)
+
+    @property
+    def noise_playing(self) -> bool:
+        return self._noise_vpp > 0 or self._noise_target_vpp > 0
 
     # -- commanding --------------------------------------------------------
 
@@ -432,6 +571,7 @@ class LaserPower:
             else:
                 # off, park, bring-up: whatever is modulating winds down first.
                 self._mod_target_vpp = 0.0
+                self._noise_target_vpp = 0.0
             if current_for_volts(want, self.front_panel_a) > MAX_CURRENT_A:
                 want = volts_for_current(MAX_CURRENT_A, self.front_panel_a)
             self._target_v = want
@@ -474,7 +614,9 @@ class LaserPower:
             raise ValueError(
                 f"amplitude must be at least {min_a * 1000:g} mA; to stop the "
                 f"modulation, stop it")
-        vpp = 2.0 * a / MOD_IN_A_PER_V
+        # Rounded as the worker's writes are (6 places), or it would never see
+        # the amplitude arrive and would rewrite it every step for ever.
+        vpp = round(2.0 * a / MOD_IN_A_PER_V, 6)
         with self._lock:
             if self._released:
                 raise PermissionError(RELEASED_TEXT)
@@ -484,6 +626,10 @@ class LaserPower:
                 raise PermissionError(
                     "laser control is locked — press Enable first. Stopping a "
                     "modulation, like turning the laser off, never needs it.")
+            if self.noise_playing:
+                raise PermissionError(
+                    "the laser is playing noise: stop it first (it winds down "
+                    "to the steady level without a step), then start the sine")
             centre = self._target_v
             if centre is None:
                 raise RuntimeError("no level to modulate about yet")
@@ -505,10 +651,127 @@ class LaserPower:
             self._ensure_thread()
         return self.state()
 
+    def modulate_noise(self, samples, sample_rate_hz: float, amplitude_a: float,
+                       top_hz: float, info: Optional[dict] = None) -> dict:
+        """Play a noise buffer about the present level, with no step.
+
+        *samples* is one period of a band-limited buffer normalised to peak 1
+        (the AWG-noise page builds it), played at *sample_rate_hz*; it then
+        swings at most +/- *amplitude_a* about the level. *top_hz* is the band's
+        top, which has to be inside MOD IN's bandwidth like a sine's frequency.
+
+        The generator blanks its output to 0 V for ~43 ms whenever it enters or
+        leaves the arbitrary waveform (scope, 12-04), so that happens only at
+        0 V on MOD IN, the dial current, where a blank is no step:
+
+        1. the level is ramped on DC to 0 V (ARB_SWITCH_V);
+        2. DC -> a MOD_START_VPP sine -> the buffer at MOD_START_VPP
+           (device.start_arb_live);
+        3. the buffer's offset is walked to the level asked for, at most
+           MAX_STEP_V a write (device.set_arb_offset_live);
+        4. the amplitude is walked up, at most MAX_STEP_V of peak a write.
+
+        Stopping (unmodulate), off, park and a level change do it backwards
+        (amplitude down, offset to 0 V, back to DC there, ramp to the level).
+        So the laser passes through the dial current on the way in and out.
+        A new buffer winds the old one out first. Needs the controls enabled
+        and 0 V inside the rails; stopping never needs anything.
+        """
+        if self._noise_block:
+            raise PermissionError(self._noise_block)
+        import numpy as np
+        x = np.asarray(samples, dtype=float)
+        a, rate, top = float(amplitude_a), float(sample_rate_hz), float(top_hz)
+        if x.ndim != 1 or x.size < 8 or not np.all(np.isfinite(x)) \
+                or float(np.max(np.abs(x))) > 1.0 + 1e-9:
+            raise ValueError("the buffer must be finite samples in [-1, +1], "
+                             "at least 8 of them")
+        if not (math.isfinite(top) and 0.0 < top <= MAX_MOD_HZ):
+            raise ValueError(
+                f"the band reaches {top:g} Hz: MOD IN's bandwidth is about "
+                f"{MAX_MOD_HZ:g} Hz, so above it the laser would not follow")
+        if not (math.isfinite(rate) and rate > 0):
+            raise ValueError("the sample rate must be positive")
+        min_a = MOD_START_VPP / 2.0 * MOD_IN_A_PER_V
+        if not (math.isfinite(a) and a >= min_a - 1e-12):
+            raise ValueError(f"amplitude must be at least {min_a * 1000:g} mA "
+                             f"peak; to stop the noise, stop it")
+        # Rounded as the worker's writes are (6 places), or it would never see
+        # the amplitude arrive and would rewrite it every step for ever.
+        vpp = round(2.0 * a / MOD_IN_A_PER_V, 6)
+        with self._lock:
+            if self._released:
+                raise PermissionError(RELEASED_TEXT)
+            if not self._prepared:
+                raise RuntimeError("CH1 is not up yet: prepare() first")
+            if not self._enabled:
+                raise PermissionError(
+                    "laser control is locked — press Enable first. Stopping "
+                    "the noise, like turning the laser off, never needs it.")
+            if self._mod_vpp > 0 or self._mod_target_vpp > 0:
+                raise PermissionError(
+                    "the laser is modulating with a sine: stop it first (it "
+                    "winds down without a step), then start the noise")
+            centre = self._target_v
+            if centre is None:
+                raise RuntimeError("no level to play the noise about yet")
+            if not self._range_held:
+                raise PermissionError(
+                    f"the output range is not held yet, and auto-ranging blanks the "
+                    f"laser for ~40 ms at about +/-2 V on MOD IN. It is held the "
+                    f"first time the laser passes +/-{RANGE_HOLD_V:g} V "
+                    f"({current_for_volts(-RANGE_HOLD_V, self.front_panel_a):.2f} or "
+                    f"{current_for_volts(RANGE_HOLD_V, self.front_panel_a):.2f} A): "
+                    f"ramp it past one of those once")
+            if self._noise_at_zero and not (
+                    self._limit_min_v - 1e-9 <= ARB_SWITCH_V <= self._limit_max_v + 1e-9):
+                raise ValueError(
+                    f"the noise goes in and out at {ARB_SWITCH_V:g} V on MOD IN "
+                    f"(the dial, {self.front_panel_a:.3f} A), where the generator's "
+                    f"43 ms blank is no step, and that is outside the guard rails "
+                    f"{current_for_volts(self._limit_min_v, self.front_panel_a):.3f}.."
+                    f"{current_for_volts(self._limit_max_v, self.front_panel_a):.3f} A")
+            amp = vpp / 2.0
+            c = current_for_volts(centre, self.front_panel_a)
+            lo_a, hi_a = self.current_limits()
+            if (centre - amp < self._limit_min_v - 1e-9
+                    or centre + amp > self._limit_max_v + 1e-9
+                    or c + a > MAX_CURRENT_A + 1e-9
+                    or c - a < MIN_CURRENT_A - 1e-9
+                    or abs(centre) + amp > MOD_IN_VMAX + 1e-9):
+                raise ValueError(
+                    f"+/-{a:.3f} A about {c:.3f} A swings {c - a:.3f}..{c + a:.3f} A, "
+                    f"outside the {lo_a:.3f}..{hi_a:.3f} A guard rails. Lower the "
+                    f"amplitude, or move the current first.")
+            self._noise_seq += 1
+            self._noise = {"seq": self._noise_seq, "samples": x.copy(),
+                           "rate": rate, "top_hz": top, "info": dict(info or {})}
+            self._noise_target_vpp = vpp
+            self._error = None
+            self._ensure_thread()
+        return self.state()
+
+    @property
+    def noise_block(self) -> Optional[str]:
+        """Why noise is refused on this instance, or None."""
+        return self._noise_block
+
+    def set_noise_block(self, reason: Optional[str]) -> dict:
+        """Refuse noise with *reason*, or allow it (None) for this run.
+
+        Lifting it does not move anything; a playing noise is not stopped by
+        blocking either (unmodulate does that)."""
+        with self._lock:
+            self._noise_block = (str(reason) if reason else None)
+        return self.state()
+
     def unmodulate(self) -> dict:
-        """Wind a modulation down to the steady level. Gated by nothing."""
+        """Wind a modulation (sine or noise) down to the steady level.
+
+        Gated by nothing."""
         with self._lock:
             self._mod_target_vpp = 0.0
+            self._noise_target_vpp = 0.0
             if self._prepared:
                 self._ensure_thread()
         return self.state()
@@ -552,37 +815,61 @@ class LaserPower:
         starts a fresh worker. Never both, never neither.
         """
         gen, ch = self._s.gen, self.channel
-        sine, vpp, freq_now = False, 0.0, None
+        # shape is what the channel generates: "DC", "SIN" (the live sine) or
+        # "USER" (the live noise buffer); vpp is the sine's or the buffer's.
+        shape, vpp, freq_now, seq_now = "DC", 0.0, None, None
         try:
             here = self._read_level()
-            if (here is None or here["function"] not in ("DC", "SIN")
-                    or here["centre_v"] is None):
+            shape = _shape((here or {}).get("function"))
+            if here is None or shape is None or here["centre_v"] is None:
                 with self._lock:
-                    self._error = (f"CH{ch} is not reporting DC or a sine "
-                                   f"({(here or {}).get('function') or 'no reply'}); "
+                    self._error = (f"CH{ch} is not reporting DC, a sine or a "
+                                   f"buffer ({(here or {}).get('function') or 'no reply'}); "
                                    f"the ramp did not start")
+                shape = "DC"
                 return
             cur = float(here["centre_v"])
-            if here["function"] == "SIN":
-                sine = True
+            if shape == "SIN":
                 vpp = float(here["amplitude_vpp"] or 0.0)
                 freq_now = here["frequency_hz"]
+            elif shape == "USER":
+                vpp = float(here["amplitude_vpp"] or 0.0)
+                with self._lock:
+                    # The buffer playing is the one this view last started (or
+                    # adopted). If none is on record it is foreign: wind it down.
+                    seq_now = self._noise_seq_now if self._noise is not None else None
 
             last = time.monotonic()
             while not self._stop.is_set():
                 with self._lock:
                     target, slew = self._target_v, self._slew
                     want_vpp, want_f = self._mod_target_vpp, self._mod_freq
-                    self._mod_vpp, self._mod_freq_now = vpp, freq_now
+                    want_n, noise = self._noise_target_vpp, self._noise
+                    self._publish(shape, vpp, freq_now, seq_now)
                     if target is None:
                         return
                     at_level = abs(target - cur) <= 1e-4
                     tuned = (want_f is None or freq_now is None
                              or abs(want_f - freq_now) <= 1e-9)
+                    same_buffer = (noise is not None and seq_now is not None
+                                   and noise["seq"] == seq_now)
+                    if (shape == "DC" and want_vpp <= 0 and want_n > 0
+                            and (noise is None or noise.get("samples") is None)):
+                        # Noise wanted but there is no buffer to start (an
+                        # adopted one was wound down): nothing to play.
+                        self._noise_target_vpp = want_n = 0.0
+                    # Noise to start from DC: it goes in only at the switch
+                    # level (0 V, where the instrument's blank is no step).
+                    noise_go = shape == "DC" and want_vpp <= 0 and want_n > 0
+                    at_zero = self._noise_at_zero
+                    switch_v = ARB_SWITCH_V if at_zero else target
+                    at_switch = abs(cur - switch_v) <= 1e-4
                     done = at_level and (
-                        (not sine and want_vpp <= 0)
-                        or (sine and want_vpp > 0 and tuned
-                            and abs(vpp - want_vpp) <= 1e-9))
+                        (shape == "DC" and want_vpp <= 0 and want_n <= 0)
+                        or (shape == "SIN" and want_vpp > 0 and tuned
+                            and abs(vpp - want_vpp) <= 1e-9)
+                        or (shape == "USER" and want_n > 0 and same_buffer
+                            and abs(vpp - want_n) <= 1e-9))
                     if done:
                         return
                 now = time.monotonic()
@@ -595,7 +882,7 @@ class LaserPower:
                     self._stop.wait(RAMP_INTERVAL_S)
                     continue
                 with self._s.lock:
-                    if sine:
+                    if shape == "SIN":
                         goal = want_vpp if at_level else 0.0
                         if goal > 0 and not tuned:
                             gen.set_sine_frequency_live(want_f, ch)
@@ -604,7 +891,7 @@ class LaserPower:
                             # Small enough that the switch moves the output by
                             # at most MOD_START_VPP / 2.
                             cur = gen.stop_sine_live(ch)
-                            sine, vpp, freq_now = False, 0.0, None
+                            shape, vpp, freq_now = "DC", 0.0, None
                         else:
                             floor = max(goal, MOD_START_VPP)
                             # Rounded as it goes over the wire, so the next
@@ -613,19 +900,59 @@ class LaserPower:
                                         else max(floor, vpp - 2 * step), 6)
                             gen.set_sine_amplitude_live(nxt, ch)
                             vpp = nxt
-                    elif not at_level:
-                        nxt = (min(target, cur + step) if target > cur
-                               else max(target, cur - step))
+                    elif shape == "USER":
+                        # The offset moves only at the start amplitude; the
+                        # buffer enters and leaves only at 0 V (the blank).
+                        keep = want_n > 0 and same_buffer
+                        small = vpp <= MOD_START_VPP + 1e-9
+                        if keep and at_level:
+                            nxt = round(min(want_n, vpp + 2 * step) if want_n > vpp
+                                        else max(want_n, vpp - 2 * step), 6)
+                            gen.set_arb_amplitude_live(nxt, ch)
+                            vpp = nxt
+                        elif not small:
+                            nxt = round(max(MOD_START_VPP, vpp - 2 * step), 6)
+                            gen.set_arb_amplitude_live(nxt, ch)
+                            vpp = nxt
+                        else:
+                            to = target if keep else (ARB_SWITCH_V if at_zero else cur)
+                            if abs(cur - to) > 1e-4:
+                                nxt = round(min(to, cur + step) if to > cur
+                                            else max(to, cur - step), 6)
+                                if abs(to - nxt) <= 1e-4:
+                                    nxt = to          # land on it, not 16 uV short
+                                gen.set_arb_offset_live(nxt, ch)
+                                cur = nxt
+                                self._hold_range_if_wide(gen, cur)
+                            else:
+                                # not kept, small, at the switch level: out to DC.
+                                cur = gen.stop_arb_live(ch, anywhere=not at_zero)
+                                shape, vpp, seq_now = "DC", 0.0, None
+                    elif noise_go and at_switch:
+                        # On DC at 0 V and noise is wanted: in through a
+                        # MOD_START_VPP sine (device.start_arb_live); the
+                        # offset is then walked to the level asked for.
+                        gen.start_arb_live(noise["samples"], noise["rate"],
+                                           MOD_START_VPP, ch, info=noise["info"],
+                                           anywhere=not at_zero)
+                        shape, vpp, seq_now = "USER", MOD_START_VPP, noise["seq"]
+                    elif noise_go or not at_level:
+                        to = switch_v if noise_go else target
+                        nxt = (min(to, cur + step) if to > cur
+                               else max(to, cur - step))
+                        if abs(to - nxt) <= 1e-4:
+                            nxt = to                  # land on it, not just short
                         # One short level write (~25 ms); the function change
                         # path would be ~350 ms. verify=False because the shape
                         # was checked above (or set by stop_sine_live) and
                         # nothing else may change it while we hold the lock.
                         gen.set_dc_level(nxt, ch, verify=False)
                         cur = nxt
+                        self._hold_range_if_wide(gen, cur)
                     else:
-                        # At the level, on DC, and a modulation is wanted.
+                        # At the level, on DC, and a sine is wanted.
                         gen.start_sine_live(want_f, MOD_START_VPP, ch)
-                        sine, vpp, freq_now = True, MOD_START_VPP, want_f
+                        shape, vpp, freq_now = "SIN", MOD_START_VPP, want_f
                 # Pace the loop. A write returns as soon as it is buffered, so
                 # without this the loop free-runs at ~0.1 ms, takes 0.002 V
                 # steps and floods the instrument with thousands of writes it
@@ -636,10 +963,22 @@ class LaserPower:
         except Exception as exc:
             with self._lock:
                 self._error = f"ramp stopped: {type(exc).__name__}: {exc}"
+                # A failed start of the noise went back to DC (start_arb_live
+                # does that); asking again would only fail again.
+                if shape == "DC":
+                    self._noise_target_vpp = 0.0
         finally:
             with self._lock:
-                self._mod_vpp, self._mod_freq_now = vpp, freq_now
+                self._publish(shape, vpp, freq_now, seq_now)
                 self._busy = False
+
+    def _publish(self, shape, vpp, freq_now, seq_now) -> None:
+        """What the worker last wrote, for state() and the gates. Lock held."""
+        sine, buf = shape == "SIN", shape == "USER"
+        self._mod_vpp = vpp if sine else 0.0
+        self._mod_freq_now = freq_now if sine else None
+        self._noise_vpp = vpp if buf else 0.0
+        self._noise_seq_now = seq_now if buf else None
 
     @property
     def ramping(self) -> bool:
@@ -660,6 +999,7 @@ class LaserPower:
             with self._lock:
                 self._target_v = MOD_IN_VMIN
                 self._mod_target_vpp = 0.0
+                self._noise_target_vpp = 0.0
                 if self._prepared:
                     self._ensure_thread()
             deadline = time.time() + timeout_s
@@ -687,34 +1027,69 @@ class LaserPower:
 
     def state(self) -> dict:
         lv = self._read_level()
-        shape = lv["function"] if lv else None
-        v = lv["centre_v"] if lv and shape in ("DC", "SIN") else None
+        shape = _shape(lv["function"]) if lv else None
+        v = lv["centre_v"] if lv and shape is not None else None
         a = None if v is None else current_for_volts(v, self.front_panel_a)
         lo, hi = self.current_limits()
         notes = []
         # The modulation as the INSTRUMENT reports it, beside what was asked.
-        mod_on = shape == "SIN"
+        sine_on = shape == "SIN"
+        noise_on = shape == "USER"
+        mod_on = sine_on or noise_on
         amp_a = (lv["amplitude_vpp"] / 2.0 * MOD_IN_A_PER_V
                  if mod_on and lv.get("amplitude_vpp") is not None else 0.0)
-        hz = lv.get("frequency_hz") if mod_on else None
+        hz = lv.get("frequency_hz") if sine_on else None
+        with self._lock:
+            noise = self._noise
+            info = dict((noise or {}).get("info") or {})
+        rms_norm = info.get("rms_norm")
+        noise_state = None
+        if noise_on or self._noise_target_vpp > 0:
+            noise_state = {
+                "playing": noise_on,
+                "ours": noise is not None,
+                "peak_a": amp_a if noise_on else 0.0,
+                "rms_a": (amp_a * rms_norm if noise_on and rms_norm else None),
+                "target_peak_a": self._noise_target_vpp / 2.0 * MOD_IN_A_PER_V,
+                "band_hz": info.get("band_hz"),
+                "top_hz": (noise or {}).get("top_hz"),
+                "sample_rate_hz": (noise or {}).get("rate"),
+                "build": info.get("build"),
+                "rms_norm": rms_norm,
+            }
         modulation = {
             "on": mod_on,
+            "kind": "noise" if noise_on else ("sine" if sine_on else None),
             "amplitude_a": amp_a,
             "frequency_hz": hz,
             "trough_a": None if a is None else a - amp_a,
             "peak_a": None if a is None else a + amp_a,
-            "target_amplitude_a": self._mod_target_vpp / 2.0 * MOD_IN_A_PER_V,
+            "target_amplitude_a": max(self._mod_target_vpp,
+                                      self._noise_target_vpp) / 2.0 * MOD_IN_A_PER_V,
             "target_frequency_hz": (self._mod_freq if self._mod_target_vpp > 0
                                     else None),
             "max_hz": MAX_MOD_HZ,
             "min_amplitude_a": MOD_START_VPP / 2.0 * MOD_IN_A_PER_V,
+            "noise": noise_state,
+            "noise_blocked": self._noise_block,
+            "switch_v": ARB_SWITCH_V if self._noise_at_zero else None,
+            "switch_at_zero": self._noise_at_zero,
         }
-        if mod_on and a is not None:
+        if sine_on and a is not None:
             notes.append(f"modulating +/-{amp_a * 1000:.1f} mA at {hz:g} Hz about "
                          f"{a:.3f} A ({a - amp_a:.3f}..{a + amp_a:.3f} A).")
-        elif shape not in (None, "DC", "SIN") and not self._released:
-            notes.append(f"CH{self.channel} is generating {shape}, which this "
-                         f"view did not put there.")
+        elif noise_on and a is not None:
+            band = info.get("band_hz")
+            notes.append(
+                f"playing noise, at most +/-{amp_a * 1000:.1f} mA"
+                + (f" ({amp_a * rms_norm * 1000:.1f} mA rms)" if rms_norm else "")
+                + (f" over {band[0]:g}-{band[1]:g} Hz" if band else "")
+                + f" about {a:.3f} A ({a - amp_a:.3f}..{a + amp_a:.3f} A)."
+                + ("" if noise is not None else
+                   " This view did not start it: any command winds it down."))
+        elif lv and shape is None and not self._released:
+            notes.append(f"CH{self.channel} is generating {lv['function']}, which "
+                         f"this view did not put there.")
         try:
             with self._s.lock:
                 out_on = self._s.gen.get_output(self.channel)
@@ -747,6 +1122,10 @@ class LaserPower:
         if self._enabled:
             notes.append(f"laser control is ENABLED ({self._enabled_by}): "
                          f"levels can be commanded up to {hi:.3f} A.")
+        if not self._range_held and not self._released:
+            notes.append("the output auto-ranges: ramps through about +/-2 V on MOD IN "
+                         "(about 0.8 and 1.2 A on a 1.0 A dial) blank the laser to the "
+                         "dial current for ~40 ms (scope, 12-04).")
         if self._error:
             notes.append(self._error)
         # The rate this can actually hold: one MAX_STEP_V write per observed
@@ -797,6 +1176,7 @@ class LaserPower:
                                if self._step_period_s else None),
             "max_step_ma": MAX_STEP_V * MOD_IN_A_PER_V * 1000,
             "modulation": modulation,
+            "range_held": self._range_held,
             "notes": notes,
             "error": self._error,
         }

@@ -93,6 +93,20 @@ LEVEL_MATCH_V = 0.002
 #: live path's step checks allow that much, and no more.
 LIVE_WRITE_RESOLUTION_V = 1e-6
 
+#: Where a driving channel may enter or leave the arbitrary function.
+#: 2026-12-04 02:04 (input D, firmware 03.01.12) showed the output BLANKED to
+#: 0 V for 43 ms near the switches into and out of the buffer, so the buffer
+#: was made to start and stop at 0 V. The 03:32 check of that showed the real
+#: cause: the auto-ranging output relay. It blanks for 23-43 ms whenever the
+#: level crosses about +/-2 V (in DC too, -1.9 V going out, -2.4 V coming in)
+#: and when the amplitude changes between 0.01 and 0.6 Vpp, and once undershot
+#: to <= -10 V for ~20 ms. The fix to measure is the range hold,
+#: :SOURce<n>:VOLTage:RANGe:AUTO OFF (DG1000Z guide p. 2-186: "the possible
+#: transient amplitude variation ... when the attenuator range is changed ...
+#: can be eliminated"). Whether the function switch itself blanks is unknown.
+ARB_SWITCH_V = 0.0
+ARB_SWITCH_TOL_V = 0.005
+
 
 class DG1022ZError(RuntimeError):
     """A SCPI exchange failed, or the instrument reported an error."""
@@ -827,6 +841,45 @@ class DG1022Z:
                     f"instrument; its output may be driving something else")
             return want
 
+    # -- the output range ----------------------------------------------------
+
+    def set_range_hold(self, hold: bool, channel: int = 1) -> bool:
+        """Hold the output's amplifier/attenuator range (True) or let it
+        auto-range (False). Returns the state read back (True = held).
+
+        ``[:SOURce<n>]:VOLTage:RANGe:AUTO {OFF|ON}``, DG1000Z programming guide
+        p. 2-186: holding "the possible transient amplitude variation of the
+        output signal when the attenuator range is changed ... can be
+        eliminated", at some cost in accuracy, resolution and fidelity.
+        Measured 2026-12-04 (input D): auto-ranging blanks the output to 0 V
+        for 23-43 ms when the level crosses about +/-2 V or the amplitude
+        changes range. The range held is the one in use when this is sent, so
+        the caller holds it where the widest range is selected (see
+        laser.RANGE_HOLD_V). Writes nothing else; moves no level.
+        """
+        n = self._channel(channel)
+        with self._lock:
+            self.write(f":SOUR{n}:VOLT:RANG:AUTO {'OFF' if hold else 'ON'}")
+            self.check(f"range {'hold' if hold else 'auto'}")
+            held = self.range_held(n)
+            if held is not bool(hold):
+                raise DG1022ZError(f"CH{n}: asked for range {'hold' if hold else 'auto'}, "
+                                   f"the instrument reports {'hold' if held else 'auto'}")
+            return held
+
+    def range_held(self, channel: int = 1) -> Optional[bool]:
+        """True if the output range is held, False if auto, None if unknown."""
+        n = self._channel(channel)
+        try:
+            r = self.query(f":SOUR{n}:VOLT:RANG:AUTO?").strip().upper()
+        except DG1022ZError:
+            return None
+        if r in ("OFF", "0"):
+            return True
+        if r in ("ON", "1"):
+            return False
+        return None
+
     def read_dc(self, channel: int = 1) -> Optional[float]:
         """The DC level from ``:APPLy?``, or None if it is not on DC."""
         n = self._channel(channel)
@@ -1038,17 +1091,31 @@ class DG1022Z:
         The centre stays where it is, so the output moves by at most half the
         change in peak-to-peak at the instant the write lands.
         """
+        return self._set_amplitude_live(channel, amplitude_vpp, "SIN", "a sine")
+
+    def set_arb_amplitude_live(self, amplitude_vpp: float,
+                               channel: int = 1) -> float:
+        """Change a driving live buffer's amplitude by a bounded step.
+
+        A buffer normalised to peak 1 moves by at most half the change in
+        peak-to-peak, the same bound as the sine's (see :meth:`start_arb_live`).
+        """
+        return self._set_amplitude_live(channel, amplitude_vpp, "USER",
+                                        "an arbitrary buffer")
+
+    def _set_amplitude_live(self, channel, amplitude_vpp, shape: str,
+                            shape_text: str) -> float:
         n = self._channel(channel)
         a = float(amplitude_vpp)
         with self._lock:
             what = f"a live amplitude of {a:g} Vpp"
             res = self._live(n, what)
             here = self.read_level(n)
-            if here["function"] != "SIN" or here["centre_v"] is None \
-                    or here["amplitude_vpp"] is None:
+            if not str(here["function"]).startswith(shape) \
+                    or here["centre_v"] is None or here["amplitude_vpp"] is None:
                 raise DG1022ZError(
                     f"CH{n} is generating {here['function'] or 'nothing readable'}, "
-                    f"not a sine: {what} was not sent")
+                    f"not {shape_text}: {what} was not sent")
             jump = abs(a - here["amplitude_vpp"]) / 2.0
             if jump > res["live_step_v"] + LIVE_WRITE_RESOLUTION_V:
                 raise ReservationError(
@@ -1058,7 +1125,7 @@ class DG1022Z:
                     f"amplitude")
             centre = float(here["centre_v"])
             self._check_levels(a, centre)
-            self._check_requested(n, "SIN", a, centre, what)
+            self._check_requested(n, shape, a, centre, what)
             self.write(f":SOUR{n}:VOLT {a:.6f}", settle=0.0)
             return a
 
@@ -1096,8 +1163,9 @@ class DG1022Z:
             if here["centre_v"] is None or here["amplitude_vpp"] is None:
                 raise DG1022ZError(f"CH{n}'s levels did not read back: {here}")
             if here["amplitude_vpp"] / 2.0 > res["live_step_v"] + LIVE_WRITE_RESOLUTION_V:
+                kind = "buffer" if str(here["function"]).startswith("USER") else "sine"
                 raise ReservationError(
-                    f"CH{n}'s sine is {here['amplitude_vpp']:g} Vpp: stopping it "
+                    f"CH{n}'s {kind} is {here['amplitude_vpp']:g} Vpp: stopping it "
                     f"now could move the output by {here['amplitude_vpp'] / 2.0:g} "
                     f"V at once. Bring the amplitude down to "
                     f"{2 * res['live_step_v']:g} Vpp or less first.")
@@ -1105,6 +1173,7 @@ class DG1022Z:
             self._check_requested(n, "DC", None, centre, f"DC {centre:g} V")
             self.write(f":SOUR{n}:APPL:DC 1,1,{centre:.6f}", settle=APPLY_SETTLE_S)
             self._function[n] = "DC"
+            self.loaded.pop(n, None)
             res["dc_last"] = centre
             self.check(f"DC {centre:g} V")
             got = self.read_level(n)
@@ -1115,6 +1184,187 @@ class DG1022Z:
                         f"CH{n} did not come back to DC {centre:g} V (read "
                         f"{got}); check the instrument")
             return centre
+
+    def stop_arb_live(self, channel: int = 1, anywhere: bool = False) -> float:
+        """A driving live buffer -> DC, ONLY at 0 V (ARB_SWITCH_V).
+
+        Leaving the arbitrary function blanks the output to 0 V for ~43 ms
+        (measured), so it is done only where that is no step: walk the offset
+        there first (:meth:`set_arb_offset_live`). Otherwise as
+        :meth:`stop_sine_live`: the amplitude has to be down to
+        ``2 * live_step_v``.
+        """
+        n = self._channel(channel)
+        with self._lock:
+            self._live(n, "a return to DC")
+            here = self.read_level(n)
+            if here["function"] == "DC":
+                return here["centre_v"]
+            if not str(here["function"]).startswith("USER"):
+                raise DG1022ZError(f"CH{n} is generating {here['function']}, not a "
+                                   f"buffer: use stop_sine_live")
+            c = here["centre_v"]
+            if anywhere and self.range_held(n) is not True:
+                raise ReservationError(
+                    f"CH{n}: leaving a live buffer away from 0 V needs the output "
+                    f"range held, and it is not")
+            if c is None or (not anywhere and abs(c - ARB_SWITCH_V) > ARB_SWITCH_TOL_V):
+                raise ReservationError(
+                    f"CH{n}'s buffer is centred on {c} V: leaving the arbitrary "
+                    f"waveform blanks the output to 0 V for ~43 ms, so it is only "
+                    f"done at {ARB_SWITCH_V:g} V. Walk the offset there first.")
+            return self.stop_sine_live(n)
+
+    def set_arb_offset_live(self, volts: float, channel: int = 1) -> float:
+        """Move a driving live buffer's centre by a bounded step, in USER.
+
+        The walk between the 0 V switch level and the level asked for. The
+        output moves by the change in offset at the instant the write lands,
+        so that is bounded by ``live_step_v``; the buffer's swing about the new
+        centre is checked against the envelope. Keeps the watchdog's restore
+        level with it.
+        """
+        n = self._channel(channel)
+        v = float(volts)
+        with self._lock:
+            what = f"a live buffer offset of {v:g} V"
+            res = self._live(n, what)
+            here = self.read_level(n)
+            if not str(here["function"]).startswith("USER") \
+                    or here["centre_v"] is None or here["amplitude_vpp"] is None:
+                raise DG1022ZError(
+                    f"CH{n} is generating {here['function'] or 'nothing readable'}, "
+                    f"not an arbitrary buffer: {what} was not sent")
+            jump = abs(v - here["centre_v"])
+            if jump > res["live_step_v"] + LIVE_WRITE_RESOLUTION_V:
+                raise ReservationError(
+                    f"CH{n}: {here['centre_v']:g} -> {v:g} V would move the output "
+                    f"by {jump:g} V at once, past the {res['live_step_v']:g} V a "
+                    f"live write may move it: step the offset")
+            a = float(here["amplitude_vpp"])
+            self._check_levels(a, v)
+            self._check_requested(n, "USER", a, v, what)
+            self.write(f":SOUR{n}:VOLT:OFFS {v:.6f}", settle=0.0)
+            res["dc_last"] = v
+            return v
+
+    # -- the live buffer -------------------------------------------------------
+    # The live sine's contract, for an arbitrary buffer: band-limited noise on
+    # MOD IN, which a sine cannot give. Same bounds, same envelope checks.
+
+    def start_arb_live(self, samples, sample_rate_hz: float,
+                       amplitude_vpp: float, channel: int = 1,
+                       info: Optional[dict] = None, anywhere: bool = False) -> dict:
+        """DC -> an uploaded buffer centred on that same level, output DRIVING.
+
+        *samples* are normalised to peak 1 at most, so the buffer swings at most
+        ``amplitude_vpp / 2`` about the centre, which is the DC level the channel
+        holds (read fresh), as for :meth:`start_sine_live`. ``amplitude_vpp``
+        must be within ``live_step_v`` (not twice it, as for the sine: see
+        below); grow it with :meth:`set_arb_amplitude_live`.
+
+        The route is DC -> a live sine at this same small amplitude -> the
+        buffer, not DC -> buffer. Rigol does not say what the DAC16 upload or
+        the function change does to a channel that is driving, or which
+        amplitude a DC channel hands on to the next shape (``:APPLy:DC`` has no
+        amplitude of its own). The DC -> sine switch is the measured one, and
+        after it the instrument HOLDS ``amplitude_vpp`` about the centre, so
+        whichever command it switches on, it plays the buffer at that small
+        amplitude. The worst case is then the sine's half amplitude plus the
+        buffer's: at most ``amplitude_vpp``. Rate, amplitude and offset are then
+        written explicitly and read back; anything that is not the buffer at
+        the asked levels goes back to DC at the centre.
+
+        Measured 2026-12-04: the switch into the arbitrary function blanks the
+        output to 0 V for ~43 ms. So this starts ONLY from DC at ARB_SWITCH_V
+        (0 V), where a blank is no step; the caller walks the level there first
+        and the offset to where it wants it afterwards (set_arb_offset_live).
+        """
+        n = self._channel(channel)
+        x = np.asarray(samples, dtype=np.float64)
+        a, rate = float(amplitude_vpp), float(sample_rate_hz)
+        if not MIN_POINTS <= x.size <= MAX_POINTS:
+            raise DG1022ZError(f"{x.size} points; the volatile buffer takes "
+                               f"{MIN_POINTS}..{MAX_POINTS}")
+        if not np.all(np.isfinite(x)) or float(np.max(np.abs(x))) > 1.0 + 1e-9:
+            raise DG1022ZError("samples must be finite and in [-1, +1]")
+        if not (math.isfinite(rate) and SRATE_MIN <= rate <= SRATE_MAX):
+            raise DG1022ZError(f"{rate:g} Sa/s is outside {SRATE_MIN:g}..{SRATE_MAX:,.0f}")
+        with self._lock:
+            what = (f"a live {a:g} Vpp buffer of {x.size} points at {rate:g} Sa/s")
+            res = self._live(n, what)
+            # The whole amplitude, not half: the sine's phase at the switch and
+            # the buffer's first sample can sit on opposite sides of the centre.
+            if a > res["live_step_v"] + LIVE_WRITE_RESOLUTION_V:
+                raise ReservationError(
+                    f"CH{n}: {what} could move the output by up to {a:g} V "
+                    f"as it starts (through the sine, then to the buffer), past "
+                    f"the {res['live_step_v']:g} V a live write may move it. "
+                    f"Start at {res['live_step_v']:g} Vpp or less and grow the "
+                    f"amplitude.")
+            here = self.read_level(n)
+            if here["function"] != "DC" or here["centre_v"] is None:
+                raise DG1022ZError(
+                    f"CH{n} is generating {here['function'] or 'nothing readable'}, "
+                    f"not DC: a live buffer starts only from a DC level, so that "
+                    f"its centre is the level already on the wire")
+            centre = float(here["centre_v"])
+            if anywhere and self.range_held(n) is not True:
+                raise ReservationError(
+                    f"CH{n}: a live buffer away from 0 V needs the output range "
+                    f"held (set_range_hold), and it is not")
+            if not anywhere and abs(centre - ARB_SWITCH_V) > ARB_SWITCH_TOL_V:
+                raise ReservationError(
+                    f"CH{n} is on DC {centre:g} V: entering the arbitrary waveform "
+                    f"blanks the output to 0 V for ~43 ms, so it is only done at "
+                    f"{ARB_SWITCH_V:g} V, where that is no step. Walk the level "
+                    f"there first, then walk the offset in the buffer.")
+            self._check_levels(a, centre)
+            self._check_requested(n, "USER", a, centre, what)
+            # 1. DC -> the small sine (checked, read back, DC again on failure).
+            self.start_sine_live(rate / x.size, a, n)
+            try:
+                # 2. The buffer, while the channel holds `a` about the centre.
+                codes = np.clip(np.round((x + 1.0) * 0.5 * DAC_MAX), 0,
+                                DAC_MAX).astype("<u2")
+                payload = codes.tobytes()
+                length = str(len(payload)).encode("ascii")
+                block = (f":SOUR{n}:TRAC:DATA:DAC16 VOLATILE,END,".encode("ascii")
+                         + b"#" + str(len(length)).encode("ascii") + length + payload)
+                try:
+                    self._need().write_raw(block)
+                except Exception as exc:
+                    self.recover()
+                    raise DG1022ZError(f"uploading {x.size} points failed ({exc}); "
+                                       f"the instrument was device-cleared")
+                time.sleep(0.3)
+                self.check(f"live upload of {x.size} points")
+                # 3. Play it at the same levels, the rate set directly (SRATE
+                # mode: see upload() for why FREQ mode is wrong here).
+                self.write(f":SOUR{n}:FUNC USER", settle=APPLY_SETTLE_S)
+                self.write(f":SOUR{n}:FUNC:ARB:MODE SRATE", settle=APPLY_SETTLE_S)
+                self.write(f":SOUR{n}:FUNC:ARB:SRAT {rate:.6f}")
+                self.write(f":SOUR{n}:VOLT {a:.6f}")
+                self.write(f":SOUR{n}:VOLT:OFFS {centre:.6f}")
+                self._function[n] = "USER"
+                self.check(what)
+                got = self.read_level(n)
+            except Exception:
+                self._force_dc(n, centre)
+                raise
+            if (not str(got["function"]).startswith("USER")
+                    or got["centre_v"] is None
+                    or abs(got["centre_v"] - centre) > LEVEL_MATCH_V
+                    or got["amplitude_vpp"] is None
+                    or abs(got["amplitude_vpp"] - a) > max(LEVEL_MATCH_V, 0.01 * a)):
+                self._force_dc(n, centre)
+                raise DG1022ZError(
+                    f"CH{n}: {what} read back as {got}; it was put back to DC "
+                    f"{centre:g} V")
+            self.loaded[n] = {"points": int(x.size), "sample_rate_hz": rate,
+                              "frequency_hz": rate / x.size, "live": True,
+                              **(info or {})}
+            return got
 
     def seed_restore_level(self, volts: float, channel: int = 1) -> float:
         """Set the level a ``restore_dc`` watchdog puts back, writing nothing.

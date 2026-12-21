@@ -11,6 +11,12 @@
 <header>
   <b>Rigol DG1022Z</b>
   <span class="sub" id="identity">connecting&hellip;</span>
+  <!-- Which channel Apply and Output act on. CH1 is the laser's MOD IN (and
+       reserved for it); CH2 drives the tip-tilt's Z input (2026-11-17). -->
+  <span class="seg" id="chsel">
+    <button data-ch="1" class="on">CH1</button><button data-ch="2">CH2</button>
+  </span>
+  <span class="sub" id="chsum"></span>
   <span class="status" id="status"></span>
 </header>
 

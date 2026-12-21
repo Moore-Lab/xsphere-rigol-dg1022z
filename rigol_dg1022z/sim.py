@@ -58,7 +58,7 @@ class SimDG1022Z:
                         "amplitude": 0.0, "offset": 0.0, "phase": 0.0,
                         "output": False, "load": float("inf"),
                         "arb_mode": "FREQ", "srate": 2e7,
-                        "points": 0, "unit": "VPP"}
+                        "points": 0, "unit": "VPP", "range_auto": True}
                     for n in (1, 2)}
         #: What was last uploaded, so a test can check the codes that went out.
         self.uploaded: dict = {}
@@ -157,6 +157,8 @@ class SimDG1022Z:
             return f"{c['srate']:E}"
         if up.endswith(":FREQ?"):
             return f"{c['frequency']:E}"
+        if up.endswith(":VOLT:RANG:AUTO?"):
+            return "ON" if c["range_auto"] else "OFF"
         if up.endswith(":VOLT:UNIT?"):
             return c["unit"]
         if up.endswith(":VOLT?"):
@@ -198,6 +200,15 @@ class SimDG1022Z:
                                         0.0, MAX_AMPLITUDE_VPP)
             if len(p) > 1:
                 c["offset"] = _clamp(p[1], -MAX_DC_V, MAX_DC_V)
+            return
+        if ":VOLT:RANG:AUTO" in up:
+            # Range hold (OFF) vs auto (ON). The real output relay's blanks are
+            # not modelled; the scope check is what measures them.
+            b = body.upper()
+            if b not in ("ON", "OFF", "1", "0"):
+                self._errors.append('-224,"Illegal parameter value"')
+                return
+            c["range_auto"] = b in ("ON", "1")
             return
         if ":VOLT:UNIT" in up:
             u = body.upper()

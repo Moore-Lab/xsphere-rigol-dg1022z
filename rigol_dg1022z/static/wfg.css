@@ -97,3 +97,8 @@ button.blocked { opacity: .55; }
 /* .grid2 sets display:grid, which would otherwise beat the hidden attribute. */
 #common-grid[hidden], .nzfp[hidden] { display:none; }
 #nz-src { flex:1; margin-left:6px; }
+
+/* The header channel switch: which channel Apply and Output act on. */
+#chsel { margin:0; }
+#chsel button { flex:0 0 auto; padding:3px 10px; }
+#chsum { font-family:ui-monospace,Consolas,monospace; }
